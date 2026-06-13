@@ -1,6 +1,7 @@
 const AIMentorChat = require('../models/AIMentorChat');
 const axios = require('axios');
 const User = require('../models/User');
+const { callOpenAI, isOpenAIConfigured } = require('../utils/openai');
 const { callGemini, isGeminiConfigured } = require('../utils/gemini');
 
 // Check if MongoDB is available
@@ -329,7 +330,7 @@ const saveChatForUser = (userId, data) => {
   }
 };
 
-// Detect navigation actions from Gemini's response
+// Detect navigation actions from AI's response
 function detectNavigationFromResponse(response) {
   const actions = [];
   const lower = response.toLowerCase();
@@ -416,31 +417,43 @@ exports.chat = async (req, res) => {
     let response = '';
     let actions = [];
     let category = detectCategory(message);
+    let aiSource = null;
 
-    // Try Gemini API first
-    if (isGeminiConfigured()) {
+    // Prepare conversation history (last 10 messages)
+    const recentHistory = messages.slice(-10).map(m => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    // Try OpenAI first (most capable)
+    if (isOpenAIConfigured()) {
       try {
-        // Prepare conversation history for Gemini (last 10 messages for context)
-        const recentHistory = messages.slice(-10).map(m => ({
-          role: m.role,
-          content: m.content,
-        }));
+        response = await callOpenAI(message, recentHistory);
+        actions = detectNavigationFromResponse(response);
+        aiSource = 'openai';
+        console.log('✅ OpenAI response generated successfully');
+      } catch (openaiError) {
+        console.error('OpenAI failed:', openaiError.message);
+        // Fall through to Gemini
+      }
+    }
 
+    // If OpenAI didn't work, try Gemini
+    if (!response && isGeminiConfigured()) {
+      try {
         response = await callGemini(message, recentHistory);
         actions = detectNavigationFromResponse(response);
-        
-        console.log('✅ Gemini API response generated successfully');
+        aiSource = 'gemini';
+        console.log('✅ Gemini response generated successfully');
       } catch (geminiError) {
-        console.error('Gemini API failed, falling back to local:', geminiError.message);
-        // Fall back to local response
-        const localResult = generateContextualResponse(message, messages);
-        response = localResult.response;
-        actions = localResult.actions;
-        category = localResult.category;
+        console.error('Gemini failed:', geminiError.message);
+        // Fall through to local
       }
-    } else {
-      // Use local response generator
-      console.log('ℹ️ Gemini API not configured, using local responses');
+    }
+
+    // If neither API worked, use local response generator
+    if (!response) {
+      console.log('ℹ️ Using local response generator');
       const localResult = generateContextualResponse(message, messages);
       response = localResult.response;
       actions = localResult.actions;
@@ -466,7 +479,8 @@ exports.chat = async (req, res) => {
       category,
       actions: actions || [],
       roadmap: getRoadmapData(),
-      aiPowered: isGeminiConfigured(),
+      aiPowered: !!aiSource,
+      aiSource: aiSource,
     });
   } catch (error) {
     console.error('Chat error:', error);
@@ -479,6 +493,7 @@ exports.chat = async (req, res) => {
         actions: actions || [],
         roadmap: getRoadmapData(),
         aiPowered: false,
+        aiSource: null,
       });
     }
     res.status(500).json({ message: error.message || 'Failed to generate response' });
@@ -501,7 +516,8 @@ exports.getChatHistory = async (req, res) => {
     res.json({
       history,
       roadmap: getRoadmapData(),
-      aiPowered: isGeminiConfigured(),
+      aiPowered: isOpenAIConfigured() || isGeminiConfigured(),
+      aiSource: isOpenAIConfigured() ? 'openai' : isGeminiConfigured() ? 'gemini' : null,
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -693,7 +709,37 @@ exports.generateStudyPlan = async (req, res) => {
     const planTopic = topic || 'DSA';
     const planDuration = duration || 12;
 
-    // If Gemini is available, use it to generate a personalized study plan
+    // Try OpenAI first
+    if (isOpenAIConfigured()) {
+      try {
+        const prompt = `Generate a detailed ${planDuration}-week study plan for ${planTopic} placement preparation. 
+Include:
+- Weekly breakdown with specific topics and goals
+- Daily practice recommendations
+- Resources and problem counts
+- Milestones and checkpoints
+Format it in clean markdown with headers, bullet points, and tables where appropriate.
+Make it specific and actionable for a student preparing for tech company placements.`;
+
+        const response = await callOpenAI(prompt, [], {
+          temperature: 0.7,
+          maxOutputTokens: 4096,
+        });
+
+        return res.json({
+          plan: {
+            title: `📚 ${planDuration}-Week ${planTopic} Study Plan`,
+            aiGenerated: true,
+            aiSource: 'openai',
+            content: response,
+          }
+        });
+      } catch (err) {
+        console.error('OpenAI study plan failed:', err.message);
+      }
+    }
+
+    // Try Gemini as fallback
     if (isGeminiConfigured()) {
       try {
         const prompt = `Generate a detailed ${planDuration}-week study plan for ${planTopic} placement preparation. 
@@ -707,18 +753,19 @@ Make it specific and actionable for a student preparing for tech company placeme
 
         const response = await callGemini(prompt, [], {
           temperature: 0.7,
-          maxOutputTokens: 2048,
+          maxOutputTokens: 4096,
         });
 
         return res.json({
           plan: {
             title: `📚 ${planDuration}-Week ${planTopic} Study Plan`,
             aiGenerated: true,
+            aiSource: 'gemini',
             content: response,
           }
         });
       } catch (err) {
-        console.error('Gemini study plan failed, using local:', err.message);
+        console.error('Gemini study plan failed:', err.message);
       }
     }
 
